@@ -1,0 +1,16 @@
+# Build output and packages
+DemoInk.exe
+build-log.txt
+release/
+*.zip
+DemoInk v*/
+
+# Personal state
+DemoInk.ini
+DemoInk-log.txt
+DemoInk-whiteboard.txt
+DemoInk-timer-image.*
+
+# Local tooling
+CLAUDE.md
+.claude/
