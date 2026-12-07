@@ -1,0 +1,35 @@
+name: Build
+
+# Builds DemoInk.exe with the same .NET Framework 4.x csc.exe that build.cmd uses,
+# so a pull request that breaks the build or uses newer-than-C# 5 syntax fails here.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile DemoInk.exe
+        shell: cmd
+        run: |
+          set CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe
+          if not exist "%CSC%" set CSC=%WINDIR%\Microsoft.NET\Framework\v4.0.30319\csc.exe
+          "%CSC%" /nologo /target:winexe /optimize+ /warnaserror+ /win32icon:DemoInk.ico /out:DemoInk.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll DemoInk.cs
+
+      - name: Package like make-release.cmd
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release\DemoInk\StreamDeck-icons | Out-Null
+          Copy-Item DemoInk.exe release\DemoInk\
+          Copy-Item StreamDeck-icons\*.png release\DemoInk\StreamDeck-icons\
+          Copy-Item DemoInk.streamDeckProfile release\DemoInk\
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DemoInk
+          path: release/DemoInk

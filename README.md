@@ -118,6 +118,8 @@ This closes any running DemoInk, compiles `DemoInk.exe` and starts it. Compiler 
 
 The source must stay C# 5, because that is what the built-in compiler supports: no string interpolation, no `?.`, no `nameof`, no expression-bodied members.
 
+Every push and pull request is also built on GitHub Actions with the same compiler. The built folder can be downloaded from the run's Artifacts section.
+
 You only need to build from source if you want to change DemoInk. To use it, download the release zip instead.
 
 ## Making a release
