@@ -253,6 +253,8 @@ namespace DemoInk
         public float FontSize;
         public long FadeAt;          // ms timestamp when fade starts, 0 = never
         public float Alpha = 1f;
+        public int FadeMs;           // length of the fade, 0 = the usual
+        public Shape Raw;            // the hand-drawn stroke this clean shape replaced, for undo
 
         // Bounds and the point array are cached. The cache key is what can change after creation:
         // point count, first and last point (a dragged shape moves its second point), width, text, font.
@@ -291,6 +293,220 @@ namespace DemoInk
             // Half the pen width plus room for anti-aliasing. Arrows keep the large pad for their heads.
             int pad = Kind == Tool.Arrow ? (int)(Width * 5) + 8 : (int)Math.Ceiling(Width / 2f) + 2;
             return Rectangle.FromLTRB(l - pad, t - pad, r + pad, b + pad);
+        }
+    }
+
+    // Turns a rough hand-drawn stroke into a clean line, arrow, rectangle or ellipse.
+    // Fit returns false when the stroke does not look enough like any of them, so it stays as drawn.
+    static class ShapeFit
+    {
+        const int N = 64;
+
+        public static bool Fit(List<Point> raw, out Tool kind, out Point a, out Point b)
+        {
+            kind = Tool.Pen; a = Point.Empty; b = Point.Empty;
+            if (raw.Count < 4) return false;
+            PointF[] p = Resample(raw, N);
+            if (p == null) return false;
+            float l, t, r, bt;
+            Box(p, 0, p.Length - 1, out l, out t, out r, out bt);
+            float w = r - l, h = bt - t, size = Math.Max(w, h);
+            if (size < 30) return false;                       // dots, ticks and handwriting stay as drawn
+
+            if (IsLine(p, 0, p.Length - 1)) { kind = Tool.Line; LineEnds(p[0], p[p.Length - 1], out a, out b); return true; }
+            if (FitArrow(p, out a, out b)) { kind = Tool.Arrow; return true; }
+            if (FitClosed(p, l, t, w, h, out kind, out a, out b)) return true;
+            return false;
+        }
+
+        // A short V drawn after a line, with its point at one end of the line, turns the line into an arrow.
+        // tip is the end of the line the V points at.
+        public static bool IsHeadFor(List<Point> raw, Point lineA, Point lineB, out Point tip)
+        {
+            tip = Point.Empty;
+            if (raw.Count < 3) return false;
+            PointF[] p = Resample(raw, 32);
+            if (p == null) return false;
+            float len = Dist(lineA, lineB);
+            if (len < 40) return false;
+            // The point of the V: the point farthest from the line joining the two ends of the stroke.
+            int v = 0; float best = -1;
+            for (int i = 0; i < p.Length; i++)
+            {
+                float d = DistToLine(p[i], p[0], p[p.Length - 1]);
+                if (d > best) { best = d; v = i; }
+            }
+            if (v < 3 || v > p.Length - 4) return false;
+            PointF vx = p[v];
+            float da = Dist(vx, lineA), db = Dist(vx, lineB);
+            Point end = da < db ? lineA : lineB, other = da < db ? lineB : lineA;
+            float near = Math.Min(da, db), head = Math.Max(Dist(vx, p[0]), Dist(vx, p[p.Length - 1]));
+            if (near > Math.Max(24f, len * 0.2f)) return false;
+            if (head > len * 0.7f || head < 8) return false;
+            // Both arms point back along the line, one on each side of it.
+            float a1 = Angle(Sub(p[0], vx), Sub(other, end)), a2 = Angle(Sub(p[p.Length - 1], vx), Sub(other, end));
+            if (a1 > 80 || a2 > 80) return false;
+            float s1 = Cross(Sub(other, end), Sub(p[0], end)), s2 = Cross(Sub(other, end), Sub(p[p.Length - 1], end));
+            if (s1 * s2 >= 0) return false;
+            tip = end;
+            return true;
+        }
+
+        // ---- lines and arrows ----
+
+        static bool IsLine(PointF[] p, int from, int to)
+        {
+            float chord = Dist(p[from], p[to]);
+            if (chord < 30) return false;
+            float path = 0, dev = 0;
+            for (int i = from + 1; i <= to; i++) path += Dist(p[i - 1], p[i]);
+            for (int i = from; i <= to; i++) dev = Math.Max(dev, DistToLine(p[i], p[from], p[to]));
+            return chord / path > 0.92f && dev <= Math.Max(7f, chord * 0.055f);
+        }
+
+        // Nearly level or upright lines are made exactly level or upright.
+        static void LineEnds(PointF s, PointF e, out Point a, out Point b)
+        {
+            float dx = e.X - s.X, dy = e.Y - s.Y;
+            double ang = Math.Abs(Math.Atan2(dy, dx) * 180 / Math.PI);
+            if (ang < 6 || ang > 174) { float y = (s.Y + e.Y) / 2; s.Y = y; e.Y = y; }
+            else if (Math.Abs(ang - 90) < 6) { float x = (s.X + e.X) / 2; s.X = x; e.X = x; }
+            a = Pt(s); b = Pt(e);
+        }
+
+        // One stroke: the shaft, then a flick back for the head. The tip is the point farthest from the start.
+        static bool FitArrow(PointF[] p, out Point a, out Point b)
+        {
+            a = Point.Empty; b = Point.Empty;
+            int k = 0; float far = -1;
+            for (int i = 0; i < p.Length; i++) far = Math.Max(far, Dist(p[0], p[i]));
+            // The first time the stroke gets there: a head drawn as two flicks returns to the tip a second time.
+            while (Dist(p[0], p[k]) < far - Math.Max(4f, far * 0.03f)) k++;
+            if (k < p.Length / 3 || k > p.Length - 3) return false;
+            if (!IsLine(p, 0, k)) return false;
+            float shaft = Dist(p[0], p[k]);
+            if (shaft < 50) return false;
+            float tail = 0, reach = 0;
+            for (int i = k + 1; i < p.Length; i++) { tail += Dist(p[i - 1], p[i]); reach = Math.Max(reach, Dist(p[i], p[k])); }
+            if (tail < shaft * 0.08f || tail > shaft * 1.1f || reach > shaft * 0.5f || reach < 8) return false;
+            // The head leaves the shaft at an angle and points back toward the start.
+            int barb = k; float bd = -1;
+            for (int i = k + 1; i < p.Length; i++) { float d = Dist(p[i], p[k]); if (d > bd) { bd = d; barb = i; } }
+            float ang = Angle(Sub(p[barb], p[k]), Sub(p[0], p[k]));
+            if (ang < 12 || ang > 75) return false;
+            LineEnds(p[0], p[k], out a, out b);
+            return true;
+        }
+
+        // ---- rectangles and ellipses ----
+
+        static bool FitClosed(PointF[] p, float l, float t, float w, float h, out Tool kind, out Point a, out Point b)
+        {
+            kind = Tool.Pen; a = Point.Empty; b = Point.Empty;
+            if (Math.Min(w, h) < 20) return false;
+            float size = Math.Max(w, h);
+            PointF last = p[p.Length - 1];
+            // Closed: the end comes back near the start, or crosses back over the first part of the stroke.
+            float gap = Dist(p[0], last);
+            if (gap > size * 0.35f)
+            {
+                float g = float.MaxValue;
+                for (int i = 0; i < p.Length / 4; i++) g = Math.Min(g, Dist(p[i], last));
+                if (g > size * 0.12f) return false;
+            }
+            float path = 0;
+            for (int i = 1; i < p.Length; i++) path += Dist(p[i - 1], p[i]);
+            float rx = w / 2, ry = h / 2, cx = l + rx, cy = t + ry, scale = (float)Math.Sqrt(rx * ry);
+            float eErr = 0, rErr = 0;
+            for (int i = 0; i < p.Length; i++)
+            {
+                float dx = p[i].X - cx, dy = p[i].Y - cy;
+                float rho = (float)Math.Sqrt((dx / rx) * (dx / rx) + (dy / ry) * (dy / ry));
+                float dc = (float)Math.Sqrt(dx * dx + dy * dy);
+                eErr += rho < 1e-3f ? scale : Math.Abs(1 - 1 / rho) * dc;
+                rErr += Math.Min(Math.Min(Math.Abs(p[i].X - l), Math.Abs(p[i].X - (l + w))), Math.Min(Math.Abs(p[i].Y - t), Math.Abs(p[i].Y - (t + h))));
+            }
+            eErr /= p.Length * scale; rErr /= p.Length * scale;
+            bool ellipse = eErr < rErr;
+            float err = ellipse ? eErr : rErr;
+            if (err > 0.085f || Math.Abs(eErr - rErr) < 0.025f) return false;
+            // It has to go most of the way round.
+            float perim = ellipse ? (float)(Math.PI * (3 * (rx + ry) - Math.Sqrt((3 * rx + ry) * (rx + 3 * ry)))) : 2 * (w + h);
+            if (path < perim * 0.75f) return false;
+            kind = ellipse ? Tool.Ellipse : Tool.Rect;
+            if (!ellipse)
+            {
+                // Each side of a box holds many points, so a corner that overshoots should not move the edge.
+                float[] xs = new float[p.Length], ys = new float[p.Length];
+                for (int i = 0; i < p.Length; i++) { xs[i] = p[i].X; ys[i] = p[i].Y; }
+                Array.Sort(xs); Array.Sort(ys);
+                int q = p.Length / 16;
+                l = xs[q]; t = ys[q]; w = xs[p.Length - 1 - q] - l; h = ys[p.Length - 1 - q] - t;
+                cx = l + w / 2; cy = t + h / 2;
+            }
+            // Nearly round circles and nearly square boxes come out exact.
+            if (Math.Abs(w - h) < Math.Max(w, h) * (ellipse ? 0.12f : 0.06f)) { float s = (w + h) / 2; l = cx - s / 2; t = cy - s / 2; w = s; h = s; }
+            a = new Point((int)Math.Round(l), (int)Math.Round(t));
+            b = new Point((int)Math.Round(l + w), (int)Math.Round(t + h));
+            return true;
+        }
+
+        // ---- helpers ----
+
+        // Evenly spaced points along the stroke, so a slow part of the stroke does not count for more.
+        static PointF[] Resample(List<Point> raw, int n)
+        {
+            float total = 0;
+            for (int i = 1; i < raw.Count; i++) total += Dist(raw[i - 1], raw[i]);
+            if (total < 1) return null;
+            float step = total / (n - 1), acc = 0;
+            PointF[] o = new PointF[n];
+            o[0] = raw[0];
+            int k = 1;
+            PointF prev = raw[0];
+            for (int i = 1; i < raw.Count && k < n - 1; i++)
+            {
+                PointF cur = raw[i];
+                float d = Dist(prev, cur);
+                while (acc + d >= step && k < n - 1)
+                {
+                    float f = (step - acc) / d;
+                    PointF q = new PointF(prev.X + (cur.X - prev.X) * f, prev.Y + (cur.Y - prev.Y) * f);
+                    o[k++] = q;
+                    d = Dist(q, cur); prev = q; acc = 0;
+                }
+                acc += d; prev = cur;
+            }
+            while (k < n) o[k++] = raw[raw.Count - 1];
+            return o;
+        }
+
+        static void Box(PointF[] p, int from, int to, out float l, out float t, out float r, out float b)
+        {
+            l = float.MaxValue; t = float.MaxValue; r = float.MinValue; b = float.MinValue;
+            for (int i = from; i <= to; i++)
+            {
+                if (p[i].X < l) l = p[i].X; if (p[i].X > r) r = p[i].X;
+                if (p[i].Y < t) t = p[i].Y; if (p[i].Y > b) b = p[i].Y;
+            }
+        }
+
+        static Point Pt(PointF p) { return new Point((int)Math.Round(p.X), (int)Math.Round(p.Y)); }
+        static PointF Sub(PointF a, PointF b) { return new PointF(a.X - b.X, a.Y - b.Y); }
+        static float Cross(PointF a, PointF b) { return a.X * b.Y - a.Y * b.X; }
+        static float Dist(PointF a, PointF b) { float dx = a.X - b.X, dy = a.Y - b.Y; return (float)Math.Sqrt(dx * dx + dy * dy); }
+        static float Angle(PointF u, PointF v)
+        {
+            double lu = Math.Sqrt(u.X * u.X + u.Y * u.Y), lv = Math.Sqrt(v.X * v.X + v.Y * v.Y);
+            if (lu < 1e-6 || lv < 1e-6) return 180;
+            double c = (u.X * v.X + u.Y * v.Y) / (lu * lv);
+            return (float)(Math.Acos(Math.Max(-1, Math.Min(1, c))) * 180 / Math.PI);
+        }
+        static float DistToLine(PointF p, PointF a, PointF b)
+        {
+            float len = Dist(a, b);
+            if (len < 1e-3f) return Dist(p, a);
+            return Math.Abs(Cross(Sub(b, a), Sub(p, a))) / len;
         }
     }
 
@@ -369,6 +585,8 @@ namespace DemoInk
         public float FadeAfterHoldSeconds = 3f;
         public float FadeInToggleSeconds = 0f;
         public bool ArrowHeadAtStart = false;
+        public bool SmartShapes = true;             // rough circles, boxes, lines and arrows snap into clean shapes
+        public bool ToolbarCollapsed = false;       // the toolbar is shrunk to a small tab
         public bool PerfLog = false;                // log any frame slower than 16 ms to DemoInk-log.txt
         // Working state from the last session; the start color and pen width above are only used until these exist.
         public Color? StateColor;
@@ -385,7 +603,7 @@ namespace DemoInk
         public static readonly string[] KeyNames = { "Draw", "Arrow", "Line", "Rectangle", "Ellipse", "Text", "Whiteboard", "Blackboard", "Clear", "Highlight", "Timer", "Eraser" };
 
         // Single keys that act while draw mode is on.
-        public static readonly string[] DrawKeyNames = { "Text", "Erase", "Highlighter", "Whiteboard", "Blackboard", "Eraser" };
+        public static readonly string[] DrawKeyNames = { "Text", "Erase", "Highlighter", "Whiteboard", "Blackboard", "Eraser", "Shapes", "Fade" };
         public Dictionary<string, uint> DrawKeyMap = new Dictionary<string, uint>();
         public uint DK(string name) { uint v; return DrawKeyMap.TryGetValue(name, out v) ? v : 0; }
 
@@ -474,12 +692,15 @@ DrawKey.Highlighter = H
 DrawKey.Whiteboard = W
 DrawKey.Blackboard = K
 DrawKey.Eraser = D
+# S: clean shapes on or off. F: fading ink on or off.
+DrawKey.Shapes = S
+DrawKey.Fade = F
 # What the pointer looks like while drawing: dot, crosshair or arrow
 Indicator = dot
 
 # ---- Colors: press the key while in draw mode. Add as many as you like. ----
 # Format: Color.<one letter or digit> = #RRGGBB
-# Keys already used in draw mode and not available here: T E W K H D
+# Keys already used in draw mode and not available here: T E W K H D S F
 Color.R = #FF3B30
 Color.G = #34C759
 Color.B = #0A84FF
@@ -509,6 +730,8 @@ HighlighterWidth = 26
 HighlighterOpacity = 40
 # Arrow head position: end (where you release) or start (where you click)
 ArrowHead = end
+# Rough circles, boxes, lines and arrows drawn with the pen snap into clean shapes
+SmartShapes = true
 
 # ---- Diagnostics ----
 # true = write any drawing frame slower than 16 ms to DemoInk-log.txt (for finding slow spots)
@@ -574,6 +797,8 @@ TimerAutoStart = true
             b.AppendLine("HighlighterWidth = " + HighlighterWidth.ToString(CultureInfo.InvariantCulture));
             b.AppendLine("HighlighterOpacity = " + HighlighterOpacity);
             b.AppendLine("ArrowHead = " + (ArrowHeadAtStart ? "start" : "end"));
+            b.AppendLine("SmartShapes = " + (SmartShapes ? "true" : "false"));
+            b.AppendLine("ToolbarCollapsed = " + (ToolbarCollapsed ? "true" : "false"));
             b.AppendLine("PerfLog = " + (PerfLog ? "true" : "false"));
             if (StateColor.HasValue) b.AppendLine("State.Color = " + HexOf(StateColor.Value));
             if (StatePenWidth > 0) b.AppendLine("State.PenWidth = " + StatePenWidth.ToString(CultureInfo.InvariantCulture));
@@ -706,6 +931,8 @@ TimerAutoStart = true
                     else if (kl == "fadeafterholdseconds") FadeAfterHoldSeconds = Clamp(Num(v), 0, 600);
                     else if (kl == "fadeintoggleseconds") FadeInToggleSeconds = Clamp(Num(v), 0, 600);
                     else if (kl == "arrowhead") ArrowHeadAtStart = v.ToLowerInvariant() == "start";
+                    else if (kl == "smartshapes") SmartShapes = Bool(v);
+                    else if (kl == "toolbarcollapsed") ToolbarCollapsed = Bool(v);
                     else if (kl == "perflog") PerfLog = Bool(v);
                     else if (kl == "state.color") StateColor = ParseColor(v);
                     else if (kl == "state.penwidth") StatePenWidth = Clamp(Num(v), 1, 60);
@@ -806,6 +1033,9 @@ TimerAutoStart = true
         class BarItem { public string Kind; public Tool Tool; public Color Color; public Rectangle R; }
         List<Shape> holdShapes = new List<Shape>();
         Shape cur;
+        Shape lastLine; long lastLineAt;       // a line that a V drawn next can turn into an arrow
+        float lastFadeSeconds = 3f;            // what the fade key turns fading back on with
+        const int SNAP_MS = 250;               // how long the hand-drawn stroke lingers after it snaps
         DrawMode drawMode = DrawMode.Off;
         bool active { get { return drawMode != DrawMode.Off; } }
         bool keyDown { get { return drawMode == DrawMode.Hold; } }
@@ -1402,6 +1632,8 @@ TimerAutoStart = true
             if (key == Cfg.DK("Whiteboard")) { SetBoard(board == Board.White ? Board.None : Board.White); return; }
             if (key == Cfg.DK("Blackboard")) { SetBoard(board == Board.Black ? Board.None : Board.Black); return; }
             if (key == Cfg.DK("Highlighter")) { highlighter = !highlighter; UpdateCursor(); return; }
+            if (key == Cfg.DK("Shapes")) { ToggleShapes(); return; }
+            if (key == Cfg.DK("Fade")) { ToggleFade(); return; }
             if (key == Cfg.DK("Eraser"))
             {
                 baseTool = baseTool == Tool.Eraser ? Tool.Pen : Tool.Eraser;
@@ -1668,6 +1900,16 @@ TimerAutoStart = true
             float k = Math.Max(1f, Math.Min(2.5f, mon.Height / 1080f));
             int bs = (int)(38 * k), gap = (int)(4 * k), sep = (int)(14 * k), pad = (int)(8 * k);
             List<BarItem> items = new List<BarItem>();
+            if (Cfg.ToolbarCollapsed)
+            {
+                // Shrunk to a small tab: the current color and a button to open the toolbar again.
+                BarItem ex = new BarItem(); ex.Kind = "expand"; items.Add(ex);
+                int cw = bs * 2, ch = (int)(bs * 0.8f) + pad;
+                barRect = new Rectangle(mon.X + (mon.Width - cw - pad * 2) / 2, mon.Bottom - ch - (int)(34 * k), cw + pad * 2, ch);
+                ex.R = new Rectangle(barRect.X + pad, barRect.Y + pad / 2, cw, ch - pad);
+                barItems = items;
+                return;
+            }
             Tool[] tools = { Tool.Pen, Tool.Line, Tool.Arrow, Tool.Rect, Tool.Ellipse, Tool.Text, Tool.Eraser };
             for (int i = 0; i < tools.Length; i++) { BarItem it = new BarItem(); it.Kind = "tool"; it.Tool = tools[i]; items.Add(it); }
             BarItem sp = new BarItem(); sp.Kind = "sep"; items.Add(sp);
@@ -1678,7 +1920,7 @@ TimerAutoStart = true
                 BarItem it = new BarItem(); it.Kind = "color"; it.Color = kv.Value; items.Add(it);
             }
             sp = new BarItem(); sp.Kind = "sep"; items.Add(sp);
-            string[] acts = { "undo", "clear", "flip", "close" };
+            string[] acts = { "undo", "clear", "flip", "min", "close" };
             for (int i = 0; i < acts.Length; i++) { BarItem it = new BarItem(); it.Kind = acts[i]; items.Add(it); }
 
             int w = pad * 2;
@@ -1717,6 +1959,16 @@ TimerAutoStart = true
                     RenderAll();
                 }
                 else if (it.Kind == "close") { ExitDraw(Cfg.ClearOnExit); return; }
+                else if (it.Kind == "min" || it.Kind == "expand")
+                {
+                    Rectangle old = barRect;
+                    Cfg.ToolbarCollapsed = it.Kind == "min";
+                    LayoutToolbar();
+                    overBar = barRect.Contains(p); ApplyCursor();
+                    Render(Rectangle.Union(old, barRect));
+                    SaveSettings();
+                    return;
+                }
                 UpdateCursor();
                 Render(barRect);
                 return;
@@ -1808,6 +2060,16 @@ TimerAutoStart = true
                         g.DrawEllipse(pen, cx - a, cy - a, a * 2, a * 2);
                         g.FillPie(fb, cx - a, cy - a, a * 2, a * 2, 90, 180);
                     }
+                    else if (it.Kind == "min")
+                        g.DrawLines(pen, new PointF[] { new PointF(cx - a * 0.8f, cy - a * 0.35f), new PointF(cx, cy + a * 0.45f), new PointF(cx + a * 0.8f, cy - a * 0.35f) });
+                    else if (it.Kind == "expand")
+                    {
+                        float d = u * 0.5f, dx = r.X + r.Width * 0.3f;
+                        using (SolidBrush b = new SolidBrush(color)) g.FillEllipse(b, dx - d / 2, cy - d / 2, d, d);
+                        using (Pen ep = new Pen(Color.FromArgb(70, ink))) g.DrawEllipse(ep, dx - d / 2, cy - d / 2, d, d);
+                        float ex = r.X + r.Width * 0.7f, ea = u * 0.28f;
+                        g.DrawLines(pen, new PointF[] { new PointF(ex - ea * 0.8f, cy + ea * 0.35f), new PointF(ex, cy - ea * 0.45f), new PointF(ex + ea * 0.8f, cy + ea * 0.35f) });
+                    }
                     else if (it.Kind == "close")
                     {
                         g.DrawLine(pen, cx - a * 0.8f, cy - a * 0.8f, cx + a * 0.8f, cy + a * 0.8f);
@@ -1889,7 +2151,19 @@ TimerAutoStart = true
             if (shapes.Count == 0) return;
             Shape s = shapes[shapes.Count - 1];
             shapes.RemoveAt(shapes.Count - 1);
-            holdShapes.Remove(s);
+            bool held = holdShapes.Remove(s);
+            lastLine = null;
+            if (s.Raw != null)
+            {
+                // A shape that snapped clean goes back to how it was drawn.
+                Shape r = s.Raw;
+                r.FadeAt = s.FadeAt; r.Alpha = s.Alpha;
+                for (int i = shapes.Count - 1; i >= 0; i--) if (shapes[i].FadeMs > 0 && shapes[i].Pts == r.Pts) shapes.RemoveAt(i);
+                shapes.Add(r);
+                if (held) holdShapes.Add(r);
+                Render(Rectangle.Union(s.Bounds(this), r.Bounds(this)));
+                return;
+            }
             Render(s.Bounds(this));
         }
 
@@ -1920,7 +2194,8 @@ TimerAutoStart = true
                 if (t < 0) continue;
                 Rectangle b = s.Bounds(this);
                 dirty = dirty.IsEmpty ? b : Rectangle.Union(dirty, b);
-                if (t >= FADE_MS) shapes.RemoveAt(i); else s.Alpha = 1f - (float)t / FADE_MS;
+                int len = s.FadeMs > 0 ? s.FadeMs : FADE_MS;
+                if (t >= len) shapes.RemoveAt(i); else s.Alpha = 1f - (float)t / len;
             }
             if (!dirty.IsEmpty) Render(dirty);
             UpdateIdleEsc();
@@ -2041,6 +2316,11 @@ TimerAutoStart = true
             Shape s = cur;
             cur = null; drawing = false;
             bool empty = s.Kind != Tool.Pen && s.Pts.Count > 1 && s.Pts[0] == s.Pts[1];
+            if (!empty && s.Kind == Tool.Pen && Cfg.SmartShapes)
+            {
+                if (MakeArrowHead(s)) return;
+                s = Snap(s);
+            }
             if (!empty)
             {
                 shapes.Add(s);
@@ -2051,7 +2331,103 @@ TimerAutoStart = true
                     timer.Start();
                 }
             }
-            Render(s.Bounds(this));
+            Render(s.Raw != null ? Rectangle.Union(s.Bounds(this), s.Raw.Bounds(this)) : s.Bounds(this));
+        }
+
+        // ---------- clean shapes ----------
+
+        // Swap a rough stroke for the clean shape it looks like. The stroke stays briefly and fades,
+        // so the audience sees it snap. Returns the stroke unchanged when it is not a shape.
+        Shape Snap(Shape s)
+        {
+            Tool kind; Point a, b;
+            if (!ShapeFit.Fit(s.Pts, out kind, out a, out b)) { lastLine = null; return s; }
+            if (kind == Tool.Arrow && Cfg.ArrowHeadAtStart) { Point t = a; a = b; b = t; }   // the head goes at the tip either way
+            Shape c = new Shape();
+            c.Kind = kind; c.Color = s.Color; c.Width = s.Width;
+            c.Pts.Add(a); c.Pts.Add(b);
+            c.Raw = s;
+            AddGhost(s);
+            if (kind == Tool.Line) { lastLine = c; lastLineAt = clock.ElapsedMilliseconds; } else lastLine = null;
+            return c;
+        }
+
+        // A V drawn at the end of a line that just snapped turns that line into an arrow.
+        bool MakeArrowHead(Shape s)
+        {
+            Shape line = lastLine;
+            lastLine = null;
+            if (line == null || shapes.Count == 0 || shapes[shapes.Count - 1] != line || line.Kind != Tool.Line) return false;
+            if (clock.ElapsedMilliseconds - lastLineAt > 5000) return false;
+            Point tip;
+            if (!ShapeFit.IsHeadFor(s.Pts, line.Pts[0], line.Pts[1], out tip)) return false;
+            Rectangle before = line.Bounds(this);
+            Shape plain = new Shape();               // Ctrl+Z gives the line back
+            plain.Kind = Tool.Line; plain.Color = line.Color; plain.Width = line.Width; plain.Raw = line.Raw;
+            plain.Pts.AddRange(line.Pts);
+            Point other = line.Pts[0] == tip ? line.Pts[1] : line.Pts[0];
+            line.Kind = Tool.Arrow;
+            line.Pts.Clear();
+            if (Cfg.ArrowHeadAtStart) { line.Pts.Add(tip); line.Pts.Add(other); } else { line.Pts.Add(other); line.Pts.Add(tip); }
+            line.Raw = plain;
+            shapes.Remove(line);
+            AddGhost(s);
+            shapes.Add(line);
+            Render(Rectangle.Union(Rectangle.Union(before, line.Bounds(this)), s.Bounds(this)));
+            return true;
+        }
+
+        void AddGhost(Shape s)
+        {
+            Shape g = new Shape();
+            g.Kind = Tool.Pen; g.Color = s.Color; g.Width = s.Width; g.Pts = s.Pts;
+            g.FadeAt = clock.ElapsedMilliseconds; g.FadeMs = SNAP_MS;
+            shapes.Add(g);
+            timer.Start();
+        }
+
+        void ToggleShapes()
+        {
+            Cfg.SmartShapes = !Cfg.SmartShapes;
+            lastLine = null;
+            ShowToast(Cfg.SmartShapes ? "Clean shapes on. Rough circles, boxes, lines and arrows snap into shape." : "Clean shapes off. Ink stays as you draw it.");
+            SaveSettings();
+        }
+
+        // Fading on: everything already on the screen starts to fade too, so this also tidies up.
+        void ToggleFade()
+        {
+            long now = clock.ElapsedMilliseconds;
+            Rectangle dirty = Rectangle.Empty;
+            if (Cfg.FadeInToggleSeconds > 0)
+            {
+                lastFadeSeconds = Cfg.FadeInToggleSeconds;
+                Cfg.FadeInToggleSeconds = 0;
+                for (int i = 0; i < screenShapes.Count; i++)
+                {
+                    Shape s = screenShapes[i];
+                    if (s.FadeAt == 0 || s.FadeMs > 0 || holdShapes.Contains(s)) continue;
+                    s.FadeAt = 0; s.Alpha = 1f;
+                    dirty = dirty.IsEmpty ? s.Bounds(this) : Rectangle.Union(dirty, s.Bounds(this));
+                }
+                ShowToast("Fading ink off. Ink stays until you clear it.");
+            }
+            else
+            {
+                Cfg.FadeInToggleSeconds = lastFadeSeconds;
+                long at = now + (long)(lastFadeSeconds * 1000);
+                for (int i = 0; i < screenShapes.Count; i++)
+                    if (screenShapes[i].FadeAt == 0 && !holdShapes.Contains(screenShapes[i])) screenShapes[i].FadeAt = at;
+                timer.Start();
+                ShowToast("Fading ink on. Each mark fades " + lastFadeSeconds.ToString("0.#", CultureInfo.InvariantCulture) + " s after you draw it.");
+            }
+            if (!dirty.IsEmpty) Render(dirty);
+            SaveSettings();
+        }
+
+        void SaveSettings()
+        {
+            try { Cfg.Save(); } catch (Exception ex) { Log.Write("Save settings: " + ex.Message); }
         }
 
         // ---------- text ----------
@@ -3509,8 +3885,10 @@ TimerAutoStart = true
             groups[1].Add(new string[] { c.ToString().Trim(), "Change color" });
             groups[1].Add(new string[] { DKey(s, "Text"), "Type text. Esc when done, Up / Down for size" });
             groups[1].Add(new string[] { DKey(s, "Highlighter"), "Highlighter on or off" });
+            groups[1].Add(new string[] { DKey(s, "Shapes"), "Clean shapes on or off" });
+            groups[1].Add(new string[] { DKey(s, "Fade"), "Fading ink on or off" });
             groups[1].Add(new string[] { "Up / Down", "Thicker or thinner pen" });
-            groups[1].Add(new string[] { "Ctrl+Z", "Undo the last mark" });
+            groups[1].Add(new string[] { "Ctrl+Z", "Undo. A snapped shape goes back to how you drew it" });
             groups[1].Add(new string[] { DKey(s, "Eraser"), "Eraser on or off. Drag over a mark to remove it" });
             groups[1].Add(new string[] { DKey(s, "Erase"), "Erase everything" });
             groups[1].Add(new string[] { DKey(s, "Whiteboard") + " / " + DKey(s, "Blackboard"), "Whiteboard / blackboard" });
@@ -4177,10 +4555,10 @@ TimerAutoStart = true
         List<HexField> colorHex = new List<HexField>();
         List<FlatBtn> colorRemove = new List<FlatBtn>();
         FlatBtn addColor;
-        Check clearOnExit, fadeHold, fadeToggle;
+        Check clearOnExit, fadeHold, fadeToggle, smartShapes;
         Slider fadeHoldSec, fadeToggleSec;
         Label fadeHoldVal, fadeToggleVal;
-        static readonly string[] DrawKeyLabels = { "Type text", "Erase all", "Highlighter", "Whiteboard", "Blackboard", "Eraser" };
+        static readonly string[] DrawKeyLabels = { "Type text", "Erase all", "Highlighter", "Whiteboard", "Blackboard", "Eraser", "Clean shapes", "Fading ink" };
         List<TextField> drawKeyBoxes = new List<TextField>();
         List<Label> drawKeyLabels = new List<Label>();
 
@@ -4328,6 +4706,7 @@ TimerAutoStart = true
 
             toolbarLabel = L(pPen, "Show toolbar", Theme.TextC);
             toolbarMode = Pick(pPen, new string[] { "On the whiteboard only", "Whenever draw mode is on", "Never" }, IndexOf(ToolbarValues, cfg.ToolbarMode));
+            smartShapes = Toggle(pPen, "Clean up rough shapes as I draw", cfg.SmartShapes);
 
             capsColors = Caps(pInk, "COLORS  (tick = start color, key = while drawing, hotkey = anywhere)");
             foreach (KeyValuePair<uint, Color> kv in cfg.ColorKeys)
@@ -4687,6 +5066,8 @@ TimerAutoStart = true
             Row(arrowLabel, arrowHead, ref y, 32);
             Row(indicatorLabel, indicator, ref y, 32);
             Row(toolbarLabel, toolbarMode, ref y, 32);
+            y += 2;
+            Place(smartShapes, LeftX, y, ColW, 26); y += 32;
             int leftBottom = y;
 
             y = 4;
@@ -4879,6 +5260,7 @@ TimerAutoStart = true
             cfg.HighlighterOpacity = penSliders[2].Value;
             cfg.FontSize = penSliders[3].Value;
             cfg.ArrowHeadAtStart = arrowHead.SelectedIndex == 1;
+            cfg.SmartShapes = smartShapes.Checked;
             cfg.Indicator = IndicatorValues[indicator.SelectedIndex];
             cfg.ClearOnExit = clearOnExit.Checked;
             cfg.FadeAfterHoldSeconds = fadeHold.Checked ? fadeHoldSec.Value : 0;

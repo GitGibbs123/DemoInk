@@ -7,9 +7,11 @@ DemoInk is a free, open source Windows tool for drawing on your live screen duri
 ## Features
 
 - Draw over any app without pausing it: freehand pen, arrow, line, rectangle, ellipse, typed text, highlighter and eraser.
+- Clean shapes: draw a rough circle, box, line or arrow with the pen and it snaps into a clean shape. Draw a V at the end of a line to turn it into an arrow. Ctrl+Z brings back what you drew. Press S while drawing to turn it on or off.
+- Fading ink: press F while drawing and every mark fades a few seconds after you draw it, so the screen keeps itself clean.
 - Tap a hotkey to stay in draw mode, or hold it to draw only while the key is down. Ink drawn while holding fades after you let go.
 - Eight ink colors, each with a single key in draw mode and a hotkey that works from any app.
-- Whiteboard and blackboard with a toolbar. The board keeps what you drew until you quit DemoInk.
+- Whiteboard and blackboard with a toolbar. The toolbar can be shrunk to a small tab with its down arrow. The board keeps what you drew until you quit DemoInk.
 - Cursor highlight: ring, disc, laser or spotlight.
 - Break timer as a floating card or full screen. Six built-in backgrounds, or your own solid color, gradient or image. Optional end sound.
 - Esc leaves draw mode without reaching the app underneath, so a slideshow stays in presenter mode.
@@ -74,11 +76,13 @@ These work while draw mode is on.
 | R G B Y O P 1 0 | Color: red, green, blue, yellow, orange, pink, white, black |
 | T | Type text. Esc when done, Up / Down for size |
 | H | Highlighter on or off |
+| S | Clean shapes on or off |
+| F | Fading ink on or off. Turning it on also fades what is already on screen |
 | D | Eraser on or off. Drag over a mark to remove it |
 | E | Erase everything |
 | W / K | Whiteboard / blackboard |
 | Up / Down | Thicker or thinner pen |
-| Ctrl+Z | Undo the last mark |
+| Ctrl+Z | Undo the last mark. On a shape that snapped clean, brings back what you drew |
 | Esc or right-click | Leave draw mode |
 
 Outside draw mode, Esc clears leftover ink first, then closes the break timer.
